@@ -25,7 +25,7 @@ const analyseBlueprint = async (imageBase64, mimeType, onProgress) => {
   const prompt = `You are a roof plan analyser. Analyse this architectural roof plan image and return a single JSON object.
 
 Rules:
-- roofPolygon: trace the OUTER boundary of the roof/building only (ignore title blocks on the right, watermarks, interior lines). Points are normalised fractions of image width/height (0.0–1.0). Clockwise from top-left. 4–12 points.
+- roofPolygon: trace the OUTER boundary of the roof/building only (ignore title blocks, watermarks, interior lines). Points are normalised fractions (0.0–1.0), clockwise from top-left. Use at most 8 vertices (merge colinear segments).
 - dimensions: read from dimension lines/annotations in feet. Estimate 30–80ft if unclear.
 - roofPitch: look for triangle symbols e.g. "5:12". Default "5:12" if not visible.
 - roofType: gable|hip|flat|shed|complex
@@ -35,7 +35,13 @@ Rules:
 Respond with ONLY this JSON, nothing else:
 {"roofPolygon":[{"x":0.1,"y":0.1},{"x":0.7,"y":0.1},{"x":0.7,"y":0.8},{"x":0.1,"y":0.8}],"dimensions":{"width":40,"length":60},"roofPitch":"5:12","roofType":"hip","roofShape":"L-shape","buildingType":"residential","wallHeight":10,"storeys":1,"orientation":"unknown","chimneys":0,"skylights":0,"vents":0,"obstacles":[],"confidence":0.8,"notes":""}
 
-IMPORTANT: Output ONLY the JSON object. No markdown. No explanation. Start with { end with }.`;
+CRITICAL: Output ONE minified JSON object on a single line — no line breaks, no indentation, no pretty-printing. No markdown. No explanation. Start with { end with }.`;
+
+  const promptTruncationRetry = `You are a roof plan analyser. Return ONE minified JSON object on a SINGLE LINE (no line breaks, no spaces for indentation).
+
+Rules: roofPolygon: outer roof boundary only, normalised 0–1, clockwise, at most 6 vertices. dimensions (feet), roofPitch "5:12" if unknown, roofType gable|hip|flat|shed|complex, roofShape rectangle|L-shape|T-shape|irregular, buildingType, wallHeight, storeys, orientation, chimneys, skylights, vents (counts), obstacles array, confidence, notes.
+
+Output only valid minified JSON starting with { ending with }.`;
 
   onProgress(20);
 
@@ -67,45 +73,10 @@ IMPORTANT: Output ONLY the JSON object. No markdown. No explanation. Start with 
     console.warn('Image resize skipped:', e.message);
   }
 
-  try {
-    // Call the local backend proxy — avoids browser CORS restrictions.
-    // The proxy at /api/anthropic/messages forwards to api.anthropic.com
-    // and injects the API key server-side.
-    const response = await fetch('/api/anthropic/messages', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 2000,
-        messages: [{
-          role: 'user',
-          content: [
-            {
-              type: 'image',
-              source: { type: 'base64', media_type: finalMime, data: finalB64 }
-            },
-            { type: 'text', text: prompt }
-          ]
-        }]
-      })
-    });
-
-    onProgress(65);
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      console.error('Claude API error:', response.status, errBody);
-      return null;
-    }
-
-    const data = await response.json();
-    const raw  = data.content?.[0]?.text || '';
-    console.log('Raw AI response:', raw); // ← helps debug malformed JSON
-
-    // Robustly extract JSON — Gemini sometimes wraps in markdown or adds commentary
+  const parseAssistantJson = (raw) => {
+    if (!raw || typeof raw !== 'string') return null;
     let parsed = null;
     try {
-      // Strategy 1: strip markdown fences and parse directly
       const stripped = raw
         .replace(/^```json\s*/i, '')
         .replace(/^```\s*/i, '')
@@ -114,28 +85,75 @@ IMPORTANT: Output ONLY the JSON object. No markdown. No explanation. Start with 
       parsed = JSON.parse(stripped);
     } catch {
       try {
-        // Strategy 2: find the first { ... } block in the response
         const match = raw.match(/\{[\s\S]*\}/);
         if (match) parsed = JSON.parse(match[0]);
       } catch {
         try {
-          // Strategy 3: extract just the JSON lines (remove comment lines)
           const jsonOnly = raw
             .split('\n')
             .filter(line => !line.trim().startsWith('//') && !line.trim().startsWith('#'))
             .join('\n');
           const match2 = jsonOnly.match(/\{[\s\S]*\}/);
           if (match2) parsed = JSON.parse(match2[0]);
-        } catch (e3) {
-          console.error('All JSON parse strategies failed:', e3.message);
-          console.error('Raw response was:', raw);
+        } catch {
           return null;
         }
       }
     }
+    return parsed;
+  };
+
+  const requestVision = async (promptText) => {
+    const response = await fetch('/api/anthropic/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 8192,
+        messages: [{
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              source: { type: 'base64', media_type: finalMime, data: finalB64 }
+            },
+            { type: 'text', text: promptText }
+          ]
+        }]
+      })
+    });
+
+    if (!response.ok) {
+      const errBody = await response.text();
+      console.error('Vision API error:', response.status, errBody);
+      return { parsed: null, raw: '', finishReason: null };
+    }
+
+    const data = await response.json();
+    const raw = data.content?.[0]?.text || '';
+    const finishReason = data.finishReason ?? null;
+    console.log('Raw AI response:', raw);
+    if (finishReason && finishReason !== 'STOP') {
+      console.warn('[BlueprintTracer] finishReason:', finishReason);
+    }
+    return { parsed: parseAssistantJson(raw), raw, finishReason };
+  };
+
+  try {
+    // Backend proxy uses Gemini; max_tokens is informational (server sets output limit).
+    onProgress(50);
+    let { parsed, raw, finishReason } = await requestVision(prompt);
+    onProgress(65);
+
+    if (!parsed && finishReason === 'MAX_TOKENS') {
+      console.warn('[BlueprintTracer] Output hit token limit; retrying with stricter prompt');
+      onProgress(55);
+      ({ parsed, raw, finishReason } = await requestVision(promptTruncationRetry));
+      onProgress(65);
+    }
 
     if (!parsed) {
-      console.error('Could not extract JSON from response:', raw);
+      console.error('Could not parse JSON from vision response:', finishReason, raw?.slice?.(0, 2000));
       return null;
     }
 
@@ -847,7 +865,7 @@ const EnhancedBlueprintTracer = ({ blueprintImage, onComplete }) => {
               runAnalysisRef.current(imageRef.current);
             }
           }} style={{ ...btn('secondary'), width: 'auto' }}>
-          {manualMode ? '🤖 Use AI Mode' : '✏ Manual Mode'}
+          {manualMode ? 'Use AI Mode' : '✏ Manual Mode'}
         </button>
         <button
           onClick={manualMode

@@ -61,7 +61,13 @@ router.post('/messages', async (req, res) => {
     }
 
     const text = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    res.json({ content: [{ type: 'text', text }], model: 'gemini-2.5-flash', role: 'assistant' });
+    res.json({
+      content: [{ type: 'text', text }],
+      model: 'gemini-2.5-flash',
+      role: 'assistant',
+      // Lets the client detect truncation (incomplete JSON) and retry
+      finishReason: finishReason || null,
+    });
 
   } catch (err) {
     console.error('[geminiProxy] fetch error:', err.message);
