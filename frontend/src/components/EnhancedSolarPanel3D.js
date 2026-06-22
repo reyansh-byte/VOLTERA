@@ -146,7 +146,7 @@ const mkTri=(mat,scene,ax,ay,az,bx,by,bz,cx,cy,cz)=>{
   scene.add(m);
 };
 
-const addHipRoof = (pts, wallH, pitchRatio, mats, scene, ridgeSegs=[]) => {
+const addHipRoof = (pts, wallH, pitchRatio, mats, scene, ridgeSegs=[], valleySegs=[]) => {
   const xs=pts.map(p=>p.x), zs=pts.map(p=>p.z);
   const minX=Math.min(...xs), maxX=Math.max(...xs);
   const minZ=Math.min(...zs), maxZ=Math.max(...zs);
@@ -212,10 +212,29 @@ const addHipRoof = (pts, wallH, pitchRatio, mats, scene, ridgeSegs=[]) => {
     );
   }
 
-  // surfaceY for panel placement — linear from wallH at eave to ridgeH at ridge
-  const surfaceY = (qx,qz) => {
+  // surfaceY for panel placement — linear from wallH at eave to ridgeH at ridge.
+  // Valley lines create downward creases: height dips toward wallH near a valley.
+  const baseY = (qx,qz) => {
     const d = Math.abs(distToRidge(qx,qz));
     return wallH + (maxDist - Math.min(d, maxDist)) * pitchRatio;
+  };
+
+  const surfaceY = (qx,qz) => {
+    let y = baseY(qx,qz);
+    // Each valley line pulls height down: the closer to the valley, the lower
+    for (const v of valleySegs) {
+      const dx=v.x2-v.x1, dz=v.z2-v.z1, vlen=Math.hypot(dx,dz)||1;
+      const t=Math.max(0,Math.min(1,((qx-v.x1)*dx+(qz-v.z1)*dz)/(vlen*vlen)));
+      const nearX=v.x1+t*dx, nearZ=v.z1+t*dz;
+      const dist=Math.hypot(qx-nearX,qz-nearZ);
+      // Valley influence radius = 1.5m; at dist=0 pulls to wallH, fades linearly
+      const radius=1.5;
+      if(dist<radius){
+        const blend=(radius-dist)/radius; // 1 at valley, 0 at edge of influence
+        y=y*(1-blend)+wallH*blend;
+      }
+    }
+    return Math.max(y, wallH);
   };
 
   return {
@@ -467,7 +486,7 @@ const buildFromBlueprint = (bp, mats, scene) => {
   // chimneyFPs: footprint polygons of each chimney for panel exclusion
   const chimneyFPs = [];
 
-  const addChimneys = (ridgeY, roofInfo = null) => {
+  const addChimneys = (ridgeY) => {
     (bp.features?.chimneys || []).forEach((ch) => {
       // ch now has {x, y, width, length} in real-world feet — use directly.
       // Fall back to evenly-spaced if position not available (AI mode).
@@ -478,6 +497,8 @@ const buildFromBlueprint = (bp, mats, scene) => {
         const allXs = footprint.map(p => p.x), allZs = footprint.map(p => p.z);
         const bMinX = Math.min(...allXs), bMinZ = Math.min(...allZs);
         const bW = Math.max(...allXs) - bMinX, bL = Math.max(...allZs) - bMinZ;
+        const dimW = (bp.dimensions?.width  || 60) * FTc;
+        const dimL = (bp.dimensions?.length || 60) * FTc;
         cx = bMinX + (ch.x / (bp.dimensions?.width  || 60)) * bW;
         cz = bMinZ + (ch.y / (bp.dimensions?.length || 60)) * bL;
         cw = Math.max((ch.width  || 2) * FTc, 0.5);
@@ -493,14 +514,13 @@ const buildFromBlueprint = (bp, mats, scene) => {
         cw = 0.7; cl = 0.7;
       }
 
-      // Sit on the actual roof surface at this x/z position
-      const chH = 1.2;
-      const roofBase = roofInfo ? roofInfo.surfaceY(cx, cz) : ridgeY;
+      // Height: from roof surface up by 1.5m
+      const chH = 1.5;
+      const baseY = ridgeY;
       const mesh = new THREE.Mesh(
         new THREE.BoxGeometry(cw, chH, cl), mats.chimney
       );
-      // Position so bottom of chimney is at roof surface, top sticks up
-      mesh.position.set(cx, roofBase + chH / 2, cz);
+      mesh.position.set(cx, baseY + chH / 2, cz);
       mesh.castShadow = true;
       scene.add(mesh);
 
@@ -525,7 +545,7 @@ const buildFromBlueprint = (bp, mats, scene) => {
   } else if (isGable) {
     const roofInfo = addGableRoof(footprint, wallH, roofPitch, mats, scene);
     addWalls(footprint, wallH, mats.wall, scene, roofInfo.surfaceY);
-    addChimneys(roofInfo.ridgeY, roofInfo);
+    addChimneys(roofInfo.ridgeY);
     panelCount = placePanelsGable(roofInfo, wallH, chimneyFPs, mats.panel, scene);
     return { panelCount, roofSurfaceY: roofInfo.ridgeY };
 
@@ -557,9 +577,15 @@ const buildFromBlueprint = (bp, mats, scene) => {
       x2: toMetre(rl.x2, rl.y2).x,  z2: toMetre(rl.x2, rl.y2).z,
     }));
 
-    const roofInfo = addHipRoof(footprint, wallH, roofPitch, mats, scene, userRidgeLines);
+    // Convert valley lines using same transform as ridge lines
+    const userValleyLines = (bp.valleyLines || []).map(vl => ({
+      x1: toMetre(vl.x1, vl.y1).x, z1: toMetre(vl.x1, vl.y1).z,
+      x2: toMetre(vl.x2, vl.y2).x, z2: toMetre(vl.x2, vl.y2).z,
+    }));
+
+    const roofInfo = addHipRoof(footprint, wallH, roofPitch, mats, scene, userRidgeLines, userValleyLines);
     addWalls(footprint, wallH, mats.wall, scene, roofInfo.surfaceY);
-    addChimneys(roofInfo.ridgeY, roofInfo);
+    addChimneys(roofInfo.ridgeY);
     panelCount = placePanelsHip(roofInfo, wallH, chimneyFPs, mats.panel, scene);
     return { panelCount, roofSurfaceY: roofInfo.ridgeY };
   }
@@ -571,7 +597,7 @@ const buildFromBlueprint = (bp, mats, scene) => {
 // If ridgeLines are passed in, builds a proper sloped hip roof
 // with the ridge aligned exactly to the drawn line.
 // ─────────────────────────────────────────────────────────────
-const buildFromMapPolygon = (roofPolygon, obstacles, mats, scene, ridgeLines = []) => {
+const buildFromMapPolygon = (roofPolygon, obstacles, mats, scene, ridgeLines = [], valleyLines = []) => {
   if (!roofPolygon || roofPolygon.length < 3)
     throw new Error('Need at least 3 polygon points. Draw a roof outline on the map first.');
 
@@ -624,7 +650,13 @@ const buildFromMapPolygon = (roofPolygon, obstacles, mats, scene, ridgeLines = [
     z2: toXZ({ lat: rl.lat2, lng: rl.lng2 }).z,
   }));
 
-  const roofInfo = addHipRoof(footprint, WALL_H, 0.2, mats, scene, ridgeSegs);
+  // Convert map valley lines (lat/lng) to XZ metres
+  const valleySegsMap = (valleyLines || []).map(vl => ({
+    x1: toXZ({ lat: vl.lat1, lng: vl.lng1 }).x, z1: toXZ({ lat: vl.lat1, lng: vl.lng1 }).z,
+    x2: toXZ({ lat: vl.lat2, lng: vl.lng2 }).x, z2: toXZ({ lat: vl.lat2, lng: vl.lng2 }).z,
+  }));
+
+  const roofInfo = addHipRoof(footprint, WALL_H, 0.2, mats, scene, ridgeSegs, valleySegsMap);
   addWalls(footprint, WALL_H, mats.wall, scene, roofInfo.surfaceY);
   const panelCount = placePanelsHip(roofInfo, WALL_H, obsFPs, mats.panel, scene);
   return { panelCount, roofSurfaceY: roofInfo.ridgeY };
@@ -674,7 +706,7 @@ const addEnvironment = (mats, scene, buildingSize = 15) => {
 // ─────────────────────────────────────────────────────────────
 // MAIN COMPONENT
 // ─────────────────────────────────────────────────────────────
-const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLines, show3D, onClose }) => {
+const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLines, valleyLines, show3D, onClose }) => {
   const mountRef    = useRef(null);
   const rendererRef = useRef(null);
   const sceneRef    = useRef(null);    // stored so PDF export can re-render
@@ -682,8 +714,6 @@ const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLine
   const [panelCount,    setPanelCount]    = useState(0);
   const [totalCapacity, setTotalCapacity] = useState(0);
   const [buildingInfo,  setBuildingInfo]  = useState(null);
-  const [skylightCount, setSkylightCount] = useState(0);
-  const [ventCount,     setVentCount]     = useState(0);
   const [error,         setError]         = useState(null);
   const [pdfGenerating, setPdfGenerating] = useState(false);
 
@@ -691,7 +721,6 @@ const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLine
     if (!show3D || !mountRef.current) return;
     const mount = mountRef.current;
     setError(null); setPanelCount(0); setTotalCapacity(0); setBuildingInfo(null);
-    setSkylightCount(0); setVentCount(0);
 
     let renderer, controls, animId;
 
@@ -744,10 +773,8 @@ const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLine
           dimensions: blueprintData.dimensions   || null,
           pitch:      blueprintData.roofPitchNotation || null,
         });
-        setSkylightCount(blueprintData.skylightCount || (blueprintData.features?.skylights?.length ?? 0));
-        setVentCount(blueprintData.ventCount || (blueprintData.features?.vents?.length ?? 0));
       } else {
-        result = buildFromMapPolygon(roofPolygon, obstacles, mats, scene, ridgeLines || []);
+        result = buildFromMapPolygon(roofPolygon, obstacles, mats, scene, ridgeLines || [], valleyLines || []);
       }
 
       // ── Auto-fit camera to building ──────────────────────────────────
@@ -830,7 +857,7 @@ const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLine
       console.error('3D scene error:', err);
       setError(err.message);
     }
-  }, [show3D, blueprintData, roofPolygon, obstacles, ridgeLines]);
+  }, [show3D, blueprintData, roofPolygon, obstacles, ridgeLines, valleyLines]);
 
   // ── PDF Export ────────────────────────────────────────────────
   const exportPDF = async () => {
@@ -923,8 +950,6 @@ const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLine
       <div class="stat highlight"><div class="stat-label">Solar Panels</div><div class="stat-value">${panelCount}</div><div class="stat-unit">units</div></div>
       <div class="stat highlight"><div class="stat-label">System Size</div><div class="stat-value">${totalCapacity.toFixed(1)}</div><div class="stat-unit">kW</div></div>
       <div class="stat highlight"><div class="stat-label">Annual Output</div><div class="stat-value">${Math.round(annualKwhCalc).toLocaleString('en-IN')}</div><div class="stat-unit">kWh/year</div></div>
-      ${skylightCount > 0 ? `<div class="stat"><div class="stat-label">Skylights</div><div class="stat-value">${skylightCount}</div><div class="stat-unit">units</div></div>` : ''}
-      ${ventCount > 0 ? `<div class="stat"><div class="stat-label">Roof Vents</div><div class="stat-value">${ventCount}</div><div class="stat-unit">units</div></div>` : ''}
     </div>
   </div>
 
@@ -1032,8 +1057,6 @@ const EnhancedSolarPanel3D = ({ blueprintData, roofPolygon, obstacles, ridgeLine
               ['System Size',   totalCapacity.toFixed(1) + ' kW'],
               ['Annual Output', Math.round(annualKwh).toLocaleString('en-IN') + ' kWh'],
               ['Est. Savings',  'Rs. ' + savingsLakh.toFixed(2) + ' L/yr'],
-              ...(skylightCount > 0 ? [['Skylights', skylightCount + ' units']] : []),
-              ...(ventCount     > 0 ? [['Vents',     ventCount     + ' units']] : []),
             ].map(([label, val]) => (
               <div key={label} style={{
                 display: 'flex', justifyContent: 'space-between', alignItems: 'center',
